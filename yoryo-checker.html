@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>容量段チェッカー</title>
+<style>
+  body { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; background-color: #FDF6E3; color: #3e2c1c; padding: 2rem; max-width: 800px; margin: 0 auto; }
+  h1 { color: #8B5E3C; border-bottom: 2px solid #D4C5B0; padding-bottom: 0.5rem; }
+  .container { background: #FFFFFF; border-radius: 12px; padding: 1.5rem; box-shadow: 0 4px 12px rgba(0,0,0,0.1); }
+  .input-group { margin-bottom: 1rem; }
+  label { display: block; font-weight: bold; margin-bottom: 0.25rem; color: #5C4033; }
+  input, select { width: 100%; padding: 0.6rem; border: 1px solid #D4C5B0; border-radius: 8px; font-size: 1rem; background: #FAF3E0; }
+  button { background: #8B5E3C; color: white; border: none; padding: 0.75rem 1.5rem; border-radius: 8px; font-size: 1rem; cursor: pointer; margin-top: 1rem; }
+  button:hover { background: #7A4F33; }
+  .result { margin-top: 1.5rem; padding: 1rem; background: #F5EBD9; border-radius: 8px; border-left: 4px solid #8B5E3C; }
+  .result p { margin: 0.5rem 0; }
+  .tier { font-size: 1.25rem; font-weight: bold; color: #8B5E3C; }
+  .warning { color: #B22222; font-weight: bold; }
+  .note { font-size: 0.9rem; color: #6b5b4f; margin-top: 1rem; }
+  .measurement { margin-top: 2rem; padding: 1rem; background: #F5EBD9; border-radius: 8px; border-left: 4px solid #A67C52; }
+  .measurement h2 { margin-top: 0; color: #8B5E3C; }
+  .measurement pre { white-space: pre-wrap; word-wrap: break-word; font-size: 0.95rem; line-height: 1.5; }
+  .quantization-note { font-size: 0.9rem; color: #6b5b4f; margin-top: 0.5rem; }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>容量段チェッカー</h1>
+  <div class="input-group">
+    <label for="fileSize">モデルファイルサイズ (GiB)</label>
+    <input type="number" id="fileSize" value="8.49" min="0.1" step="0.01">
+  </div>
+  <div class="input-group">
+    <label for="quantization">量子化</label>
+    <select id="quantization">
+      <option value="Q3_K_M">Q3_K_M</option>
+      <option value="Q4_K_M" selected>Q4_K_M</option>
+      <option value="Q5_K_M">Q5_K_M</option>
+      <option value="Q6_K">Q6_K</option>
+      <option value="Q8_0">Q8_0</option>
+    </select>
+    <div class="quantization-note">※量子化を選ぶとファイルサイズ欄が参考値に連動します。参考ファイルサイズは配布者により異なります（計算式による目安）。Q4_K_Mの8.49GiBは公式版の実測です。</div>
+  </div>
+  <div class="input-group">
+    <label for="contextLength">文脈長</label>
+    <select id="contextLength">
+      <option value="16K">16K</option>
+      <option value="32K">32K</option>
+      <option value="64K">64K</option>
+    </select>
+  </div>
+  <button id="judgeButton">判定する</button>
+  <div class="result" id="result" style="display:none;">
+    <h2>判定結果</h2>
+    <p>必要VRAM: <span id="requiredGiB">--</span> GiB</p>
+    <p>容量段: <span id="tierDisplay" class="tier">--</span></p>
+    <p>RAM目安: <span id="ramEstimate">--</span></p>
+    <p id="warning" class="warning"></p>
+  </div>
+</div>
+
+<div class="measurement">
+  <h2>実測データ（参考）</h2>
+  <pre>MiniCPM5-15B-A2.5B Q4_K_M: ファイル8.49GiB、VRAM増分 約9.2GiB（文脈16K）/ 約9.6GiB（文脈32K）、RAM常駐 約9〜10GB、生成速度 205〜209 tok/s（RTX 4070 Ti SUPERでの実測）
+※この判定式は実測からの計算式であり、他モデルでの実測値ではありません。</pre>
+</div>
+
+<script>
+const QUANTIZATION_SIZES = {
+  Q3_K_M: 7.0,
+  Q4_K_M: 8.49,
+  Q5_K_M: 10.84,
+  Q6_K: 12.42,
+  Q8_0: 14.87
+};
+
+function judgeTier(fileGiB, ctxK) {
+  const ctxAdd = { '16K': 0.8, '32K': 1.2, '64K': 2.0 }[ctxK];
+  if (ctxAdd === undefined) {
+    return { requiredGiB: null, tier: null };
+  }
+  const required = fileGiB + ctxAdd;
+  if (required > 32) {
+    return { requiredGiB: required, tier: null };
+  }
+  const tiers = [12, 16, 20, 32];
+  let tier = null;
+  for (let t of tiers) {
+    if (t >= required) {
+      tier = t;
+      break;
+    }
+  }
+  return { requiredGiB: required, tier: tier };
+}
+
+function updateResult() {
+  const quantization = document.getElementById('quantization').value;
+  const refSize = QUANTIZATION_SIZES[quantization];
+  const fileInput = document.getElementById('fileSize');
+
+  let fileGiB = parseFloat(fileInput.value);
+  if (isNaN(fileGiB) || fileGiB < 0.1) {
+    fileGiB = refSize;
+    fileInput.value = refSize;
+  }
+
+  const ctxK = document.getElementById('contextLength').value;
+
+  if (isNaN(fileGiB) || fileGiB < 0) {
+    document.getElementById('result').style.display = 'none';
+    document.getElementById('warning').textContent = '';
+    return;
+  }
+
+  const result = judgeTier(fileGiB, ctxK);
+  const requiredGiB = result.requiredGiB;
+  const tier = result.tier;
+
+  document.getElementById('requiredGiB').textContent = requiredGiB.toFixed(2);
+
+  if (tier === null) {
+    document.getElementById('tierDisplay').textContent = '諦めライン';
+    document.getElementById('warning').textContent = 'VRAM不足：量子化を下げるかRAMオフロードが必要です';
+    document.getElementById('warning').classList.add('warning');
+  } else {
+    document.getElementById('tierDisplay').textContent = tier + 'GB';
+    document.getElementById('warning').textContent = '';
+  }
+
+  const ramMin = fileGiB + 1;
+  const ramMax = fileGiB + 1.5;
+  document.getElementById('ramEstimate').textContent = '約' + ramMin.toFixed(2) + '〜' + ramMax.toFixed(2) + 'GB';
+
+  document.getElementById('result').style.display = 'block';
+}
+
+function syncFileSizeWithQuantization() {
+  const quantization = document.getElementById('quantization').value;
+  const refSize = QUANTIZATION_SIZES[quantization];
+  document.getElementById('fileSize').value = refSize;
+}
+
+document.getElementById('judgeButton').addEventListener('click', updateResult);
+document.getElementById('fileSize').addEventListener('input', updateResult);
+document.getElementById('contextLength').addEventListener('change', updateResult);
+document.getElementById('quantization').addEventListener('change', function() {
+  syncFileSizeWithQuantization();
+  updateResult();
+});
+
+syncFileSizeWithQuantization();
+updateResult();
+</script>
+</body>
+</html>
